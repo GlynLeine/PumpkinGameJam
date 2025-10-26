@@ -1,0 +1,117 @@
+#pragma kernel floodfill
+#pragma kernel compose
+
+Texture2D<float> carveInput;
+RWTexture2D<float> floodfillOutput;
+
+RWTexture2D<uint> closedNodes;
+RWStructuredBuffer<uint2> openNodes;
+RWByteAddressBuffer counters;
+
+uint getOpenNodesMaxCount()
+{
+    uint totalSize;
+    uint stride;
+    openNodes.GetDimensions(totalSize, stride);
+    return totalSize;
+}
+
+void appendNode(uint2 node)
+{
+    if (node.x >= 256 || node.y >= 256)
+    {
+        return;
+    }
+
+    uint isClosedNode;
+    InterlockedExchange(closedNodes[node], 1, isClosedNode);
+
+    if (isClosedNode == 1)
+    {
+        return;
+    }
+
+    uint totalSize = getOpenNodesMaxCount();
+
+    uint index;
+    counters.InterlockedAdd(0, -1, index);
+    openNodes[totalSize - index] = node;
+}
+
+bool consumeNode(out uint2 node)
+{
+    uint totalSize = getOpenNodesMaxCount();
+
+    uint index;
+    counters.InterlockedAdd(0, 1, index);
+    if (index >= totalSize)
+    {
+        counters.InterlockedAdd(0, -1);
+        node = uint2(0, 0);
+        return false;
+    }
+    index = totalSize - index;
+    node = openNodes[index - 1];
+    return true;
+}
+
+// If we run out of capacity, this will also be false. This way the shader is self terminating.
+bool isThereWorkLeft()
+{
+    return counters.Load(0) < getOpenNodesMaxCount();
+}
+
+void handleNode(uint2 node)
+{
+    if (carveInput[node] < 0.5)
+    {
+        floodfillOutput[node] = 1.0;
+        appendNode(node + uint2(1, 0));
+        appendNode(node + uint2(0, 1));
+        appendNode(node - uint2(1, 0));
+        appendNode(node - uint2(0, 1));
+    }
+}
+
+groupshared bool workLeft;
+
+[numthreads(256, 1, 1)]
+void floodfill(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupThreadID)
+{
+    if (groupId.x == 0 && groupId.y == 0 && groupId.z == 0)
+    {
+        workLeft = true;
+    }
+    
+    uint2 currentNode = uint2(id.x, 0);
+    closedNodes[currentNode] = 1;
+    bool currentlyActive = true;
+    
+    AllMemoryBarrierWithGroupSync();
+
+    while (workLeft)
+    {
+        if (currentlyActive)
+        {
+            handleNode(currentNode);
+        }
+
+        AllMemoryBarrierWithGroupSync();
+        if (groupId.x == 0 && groupId.y == 0 && groupId.z == 0)
+        {
+            workLeft = isThereWorkLeft();
+        }
+        AllMemoryBarrierWithGroupSync();
+        
+        currentlyActive = consumeNode(currentNode);
+    }
+}
+
+Texture2D<float> floodfillInput;
+RWTexture2D<float> composeOutput;
+
+[numthreads(32, 32, 1)]
+void compose(uint3 id : SV_DispatchThreadID)
+{
+    composeOutput[id.xy] = carveInput[id.xy] + (1.0 - floodfillInput[id.xy]);
+}
